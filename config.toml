@@ -1,0 +1,4 @@
+model_path = "inkling-2-mini"
+endpoint_url = "http://localhost:11434/v1/responses"
+max_context_length = 262000
+max_output_tokens = 32000

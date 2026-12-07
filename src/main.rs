@@ -1,0 +1,78 @@
+use rustyline::error::ReadlineError;
+use rustyline::DefaultEditor;
+
+use anyhow::{Context, Result};
+
+use verse::agent::{Agent};
+use verse::config;
+use verse::events::{AgentEvent};
+use verse::tools::{ShellTool, Tool};
+
+enum Prompt {
+    Line(String),
+    Quit,
+    Continue,
+}
+
+fn read_prompt(rl: &mut DefaultEditor) -> rustyline::Result<Prompt> {
+    match rl.readline("> ") {
+        Ok(line) => {
+            if line.trim().is_empty() {
+                return Ok(Prompt::Continue);
+            }
+            rl.add_history_entry(line.as_str())?;
+            Ok(Prompt::Line(line))
+        },
+        Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => {
+            Ok(Prompt::Quit)
+        },
+        Err(err) => {
+            Err(err)
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let config_path = "config.toml";
+    let config = config::read_config(config_path).with_context(|| format!("failed to read config at {config_path}."))?;
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(ShellTool)];
+    let mut agent = Agent::new(
+        config,
+        tools,
+    );
+
+    let mut rl = DefaultEditor::new()?;
+
+    loop {
+        let user_message = read_prompt(&mut rl)?;
+        let prompt = match user_message {
+            Prompt::Line(line) => line,
+            Prompt::Continue => {
+                continue
+            },
+            Prompt::Quit => {
+                println!("Quit");
+                break;
+            }
+        };
+        let mut render = |event: AgentEvent| match event {
+            AgentEvent::Reasoning { text } => {
+                println!("Reasoning {text}");
+            }
+            AgentEvent::AssistantMessageEnd {text } => {
+                println!("{text}");
+            }
+            AgentEvent::ToolCallStart { name, args } => println!("<running>: {name} with {args}"),
+            AgentEvent::ToolCallEnd { output, .. } => println!("{output}"),
+            AgentEvent::Error { message } => eprintln!("Error: {message}"),
+            _ => {}
+        };
+
+        agent.run_loop(
+            prompt,
+            &mut render
+        )?;
+    }
+
+    Ok(())
+}
