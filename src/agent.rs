@@ -27,6 +27,9 @@ impl AgentContext {
     pub fn append_to_history(&mut self, turn: protocol::TurnItem) {
         self.history.push(turn);
     }
+    pub fn truncate_history(&mut self, n: usize) {
+        self.history.truncate(n)
+    }
 }
 
 pub struct Agent {
@@ -69,6 +72,7 @@ impl Agent {
         user_prompt: String,
         on_event: &mut dyn FnMut(events::AgentEvent)
     ) -> Result<()> {
+        let run_start = self.context.history().len();
         self.context.append_to_history(protocol::TurnItem::User(protocol::UserMessage {role: String::from("user"), content: user_prompt}));
         on_event(events::AgentEvent::AgentStart);
         loop {
@@ -79,6 +83,9 @@ impl Agent {
                 Err(e) => {
                     on_event(events::AgentEvent::Error {message: format!("{e:#}")});
                     on_event(events::AgentEvent::TurnEnd);
+                    if self.context.history().len() == run_start + 1 {
+                        self.context.truncate_history(run_start);
+                    }
                     break;
                 }
             };
@@ -97,7 +104,7 @@ impl Agent {
                     }
                     protocol::OutputItem::Reasoning {summary, .. } => {
                         let text = summary.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
-                        on_event(events::AgentEvent::Reasoning { text: text});
+                        on_event(events::AgentEvent::Reasoning { text });
                     }
                     protocol::OutputItem::FunctionCall {call_id, name, arguments, ..} => {
                         on_event(events::AgentEvent::ToolCallStart { name: name.clone(), args: arguments.clone() });
@@ -208,5 +215,77 @@ mod tests {
             AgentEvent::AgentEnd,
         ]);
         assert_eq!(agent.context.history().len(), 4);
+    }
+
+    #[test]
+    fn run_failed_request() {
+        let mut agent = test_agent(vec![]);
+        let mut events = Vec::new();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::Error {message: "mock ran out of responses".into()},
+            AgentEvent::TurnEnd,
+            AgentEvent::AgentEnd,
+        ]);
+        assert_eq!(agent.context.history().len(), 0);
+    }
+
+    #[test]
+    fn run_failed_request_after_tool() {
+        let mut agent = test_agent(vec![
+            response(json!([
+                {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+                }])),
+        ]);
+        let mut events = Vec::new();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::ToolCallStart {name: "echo".into(), args: r#"{"text": "hello"}"#.into()},
+            AgentEvent::ToolCallEnd { name: "echo".into(), output: "hello".into(), is_error: false },
+            AgentEvent::TurnEnd,
+            AgentEvent::TurnStart,
+            AgentEvent::Error {message: "mock ran out of responses".into()},
+            AgentEvent::TurnEnd,
+            AgentEvent::AgentEnd,
+        ]);
+        assert_eq!(agent.context.history().len(), 3);
+        assert!(matches!(
+            agent.context.history().last(),
+            Some(protocol::TurnItem::FunctionOutput(_))
+        ));
+    }
+
+    #[test]
+    fn run_unknown_tool() {
+        let mut agent = test_agent(vec![
+            response(json!([
+                {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "unknown_tool", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+                }])),
+            response(json!([{
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "done", "annotations": []}],
+            }]))
+        ]);
+        let mut events = Vec::new();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::ToolCallStart {name: "unknown_tool".into(), args: r#"{"text": "hello"}"#.into()},
+            AgentEvent::ToolCallEnd { name: "unknown_tool".into(), output: "ERROR: unknown tool unknown_tool".into(), is_error: true },
+            AgentEvent::TurnEnd,
+            AgentEvent::TurnStart,
+            AgentEvent::AssistantMessageEnd { text: "done".into() },
+            AgentEvent::TurnEnd,
+            AgentEvent::AgentEnd,
+        ]);
     }
 }
