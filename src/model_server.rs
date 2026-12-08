@@ -1,6 +1,17 @@
 use crate::protocol::{Payload, ModelResponse};
 
+use anyhow::Result;
 use url::Url;
+
+pub trait ModelClient {
+    fn sample(&self, payload: &Payload<'_>) -> anyhow::Result<ModelResponse>;
+}
+
+impl ModelClient for Endpoint {
+    fn sample(&self, payload: &Payload<'_>) -> anyhow::Result<ModelResponse> {
+        Ok(self.post(payload)?)
+    }
+}
 
 pub struct Endpoint {
     url: Url,

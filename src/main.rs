@@ -7,6 +7,7 @@ use verse::agent::{Agent};
 use verse::config;
 use verse::events::{AgentEvent};
 use verse::tools::{ShellTool, Tool};
+use verse::model_server::{Endpoint};
 
 enum Prompt {
     Line(String),
@@ -36,8 +37,10 @@ fn main() -> Result<()> {
     let config_path = "config.toml";
     let config = config::read_config(config_path).with_context(|| format!("failed to read config at {config_path}."))?;
     let tools: Vec<Box<dyn Tool>> = vec![Box::new(ShellTool)];
+    let client = Box::new(Endpoint::from_url(config.endpoint_url.clone()));
     let mut agent = Agent::new(
         config,
+        client,
         tools,
     );
 

@@ -1,6 +1,6 @@
 use crate::config;
 use crate::protocol;
-use crate::model_server;
+use crate::model_server::{ModelClient};
 use crate::events;
 
 use anyhow::{Context, Result, anyhow};
@@ -31,7 +31,7 @@ impl AgentContext {
 
 pub struct Agent {
     config: config::Config,
-    client: model_server::Endpoint,
+    client: Box<dyn ModelClient>,
     tools: Vec<Box<dyn Tool>>,
     tool_definitions: Vec<ToolDefinition>,
     context: AgentContext,
@@ -40,11 +40,11 @@ pub struct Agent {
 impl Agent {
     pub fn new(
         config: config::Config,
+        client: Box<dyn ModelClient>,
         tools: Vec<Box<dyn Tool>>,
     ) -> Self {
         let tool_definitions = tools.iter().map(|t| t.definition()).collect();
         let agent_context = AgentContext::new();
-        let client = model_server::Endpoint::from_url(config.endpoint_url.clone());
         Self {
             config,
             client,
@@ -61,7 +61,7 @@ impl Agent {
             tools: &self.tool_definitions,
             max_output_tokens: self.config.max_output_tokens,
         };
-        Ok(self.client.post(&payload)?)
+        self.client.sample(&payload)
     }
 
     pub fn run_loop(
@@ -122,5 +122,91 @@ impl Agent {
         }
         on_event(events::AgentEvent::AgentEnd);
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::AgentEvent;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    struct MockClient {
+        responses: RefCell<VecDeque<protocol::ModelResponse>>,
+    }
+
+    impl ModelClient for MockClient {
+        fn sample(&self, _payload: &protocol::Payload<'_>) -> anyhow::Result<protocol::ModelResponse> {
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| anyhow!("mock ran out of responses"))
+        }
+    }
+
+    struct EchoTool;
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {"echo"}
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition { 
+                kind: "function".to_string(),
+                name: "echo".to_string(),
+                description: "Echo the text back".to_string(),
+                parameters: None,
+            }
+        }
+        fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String> {
+            Ok(args["text"].as_str().unwrap_or_default().to_string())
+        }
+    }
+
+    fn response(output: serde_json::Value) -> protocol::ModelResponse {
+        serde_json::from_value(json!({
+            "id": "resp_1", "object": "response", "created_at": 0,
+            "status": "completed", "model": "mock", "output": output
+        })).unwrap()
+    }
+
+    fn test_agent(responses: Vec<protocol::ModelResponse>) -> Agent {
+        let config = config::Config {
+            model_path: "mock".into(),
+            endpoint_url: "http://localhost".parse().unwrap(),
+            max_context_length: 1000,
+            max_output_tokens: 100,
+        };
+        let client = MockClient {responses: RefCell::new(responses.into()) };
+        Agent::new(config, Box::new(client), vec![Box::new(EchoTool)])
+    }
+
+    #[test]
+    fn runs_a_tool_call_then_finishes_on_message() {
+        let mut agent = test_agent(vec![
+            response(json!([
+                {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+                }])),
+            response(json!([{
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "done", "annotations": []}],
+            }]))
+        ]);
+        let mut events = Vec::new();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::ToolCallStart {name: "echo".into(), args: r#"{"text": "hello"}"#.into()},
+            AgentEvent::ToolCallEnd { name: "echo".into(), output: "hello".into(), is_error: false },
+            AgentEvent::TurnEnd,
+            AgentEvent::TurnStart,
+            AgentEvent::AssistantMessageEnd { text: "done".into() },
+            AgentEvent::TurnEnd,
+            AgentEvent::AgentEnd,
+        ]);
+        assert_eq!(agent.context.history().len(), 4);
     }
 }
