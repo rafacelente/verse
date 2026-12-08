@@ -1,17 +1,19 @@
 use anyhow::Context;
+use async_trait::async_trait;
 
 use crate::protocol::ToolDefinition;
 
 
-
+#[async_trait]
 pub trait Tool {
     fn name(&self) -> &str;
     fn definition(&self) -> ToolDefinition;
-    fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String>;
+    async fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String>;
 }
 
 pub struct ShellTool;
 
+#[async_trait]
 impl Tool for ShellTool {
     fn name(&self) -> &str { "shell" }
 
@@ -28,23 +30,16 @@ impl Tool for ShellTool {
         }
     }
 
-    fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String> {
+    async fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String> {
         let command = args.get("command").and_then(|v| v.as_str()).context("shell tool: missing 'command' argument.")?;
-        match std::process::Command::new("/bin/sh")
+        let out = tokio::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(command)
-            .output()
-        {
-            Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                Ok(format!("{code}\n{stdout}{stderr}"))
-            },
-            Err(err) => {
-                Err(err.into())
-            }
-        }   
+            .output().await?;
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Ok(format!("{code}\n{stdout}{stderr}"))
     }
     
 }

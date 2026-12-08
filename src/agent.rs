@@ -57,17 +57,26 @@ impl Agent {
         }
     }
 
-    fn sample(&self) -> Result<protocol::ModelResponse> {
+    async fn sample(&self) -> Result<protocol::ModelResponse> {
         let payload = protocol::Payload {
             model: &self.config.model_path, 
             input: self.context.history(), 
             tools: &self.tool_definitions,
             max_output_tokens: self.config.max_output_tokens,
         };
-        self.client.sample(&payload)
+        self.client.sample(&payload).await
     }
 
-    pub fn run_loop(
+    async fn run_tool(&self, name: &str, arguments: &str) -> Result<String> {
+        let tool = self.tools.iter()
+            .find(|t| t.name() == name)
+            .ok_or_else(|| anyhow!("unknown tool {name}"))?;
+        let args = serde_json::from_str(arguments)
+            .with_context(|| format!("invalid arguments for tool {name}"))?;
+        tool.execute(&args).await
+    }
+
+    pub async fn run_loop(
         &mut self,
         user_prompt: String,
         on_event: &mut dyn FnMut(events::AgentEvent)
@@ -77,7 +86,7 @@ impl Agent {
         on_event(events::AgentEvent::AgentStart);
         loop {
             on_event(events::AgentEvent::TurnStart);
-            let try_response = self.sample();
+            let try_response = self.sample().await;
             let response = match try_response {
                 Ok(response) => response,
                 Err(e) => {
@@ -108,14 +117,7 @@ impl Agent {
                     }
                     protocol::OutputItem::FunctionCall {call_id, name, arguments, ..} => {
                         on_event(events::AgentEvent::ToolCallStart { name: name.clone(), args: arguments.clone() });
-                        let try_result = self.tools.iter()
-                                                        .find(|t| t.name() == name)
-                                                        .ok_or_else(|| anyhow!("unknown tool {name}"))
-                                                        .and_then(|tool| {
-                                                            let args = serde_json::from_str(arguments)
-                                                                    .with_context(|| format!("invalid arguments for tool {name}"))?;
-                                                            tool.execute(&args)
-                                                        });
+                        let try_result = self.run_tool(name, arguments).await;
                         let is_err = try_result.is_err();
                         let result = try_result.unwrap_or_else(|err| format!("ERROR: {err:#}"));
                         let function_call_output = protocol::FunctionCallOutput::from_call_id_and_output(call_id, &result);
@@ -137,24 +139,29 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::events::AgentEvent;
+    use async_trait::async_trait;
     use serde_json::json;
-    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::Mutex;
 
     struct MockClient {
-        responses: RefCell<VecDeque<protocol::ModelResponse>>,
+        responses: Mutex<VecDeque<protocol::ModelResponse>>,
     }
 
+    #[async_trait]
     impl ModelClient for MockClient {
-        fn sample(&self, _payload: &protocol::Payload<'_>) -> anyhow::Result<protocol::ModelResponse> {
+        async fn sample(&self, _payload: &protocol::Payload<'_>) -> anyhow::Result<protocol::ModelResponse> {
             self.responses
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .pop_front()
                 .ok_or_else(|| anyhow!("mock ran out of responses"))
         }
     }
 
     struct EchoTool;
+
+    #[async_trait]
     impl Tool for EchoTool {
         fn name(&self) -> &str {"echo"}
         fn definition(&self) -> ToolDefinition {
@@ -165,7 +172,7 @@ mod tests {
                 parameters: None,
             }
         }
-        fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String> {
+        async fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String> {
             Ok(args["text"].as_str().unwrap_or_default().to_string())
         }
     }
@@ -184,12 +191,12 @@ mod tests {
             max_context_length: 1000,
             max_output_tokens: 100,
         };
-        let client = MockClient {responses: RefCell::new(responses.into()) };
+        let client = MockClient {responses: Mutex::new(responses.into()) };
         Agent::new(config, Box::new(client), vec![Box::new(EchoTool)])
     }
 
-    #[test]
-    fn runs_a_tool_call_then_finishes_on_message() {
+    #[tokio::test]
+    async fn runs_a_tool_call_then_finishes_on_message() {
         let mut agent = test_agent(vec![
             response(json!([
                 {
@@ -202,7 +209,7 @@ mod tests {
             }]))
         ]);
         let mut events = Vec::new();
-        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).await.unwrap();
         assert_eq!(events, vec![
             AgentEvent::AgentStart,
             AgentEvent::TurnStart,
@@ -217,11 +224,11 @@ mod tests {
         assert_eq!(agent.context.history().len(), 4);
     }
 
-    #[test]
-    fn run_failed_request() {
+    #[tokio::test]
+    async fn run_failed_request() {
         let mut agent = test_agent(vec![]);
         let mut events = Vec::new();
-        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).await.unwrap();
         assert_eq!(events, vec![
             AgentEvent::AgentStart,
             AgentEvent::TurnStart,
@@ -232,8 +239,8 @@ mod tests {
         assert_eq!(agent.context.history().len(), 0);
     }
 
-    #[test]
-    fn run_failed_request_after_tool() {
+    #[tokio::test]
+    async fn run_failed_request_after_tool() {
         let mut agent = test_agent(vec![
             response(json!([
                 {
@@ -242,7 +249,7 @@ mod tests {
                 }])),
         ]);
         let mut events = Vec::new();
-        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).await.unwrap();
         assert_eq!(events, vec![
             AgentEvent::AgentStart,
             AgentEvent::TurnStart,
@@ -261,8 +268,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn run_unknown_tool() {
+    #[tokio::test]
+    async fn run_unknown_tool() {
         let mut agent = test_agent(vec![
             response(json!([
                 {
@@ -275,7 +282,7 @@ mod tests {
             }]))
         ]);
         let mut events = Vec::new();
-        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).unwrap();
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).await.unwrap();
         assert_eq!(events, vec![
             AgentEvent::AgentStart,
             AgentEvent::TurnStart,

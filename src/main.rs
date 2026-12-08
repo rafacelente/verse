@@ -33,7 +33,8 @@ fn read_prompt(rl: &mut DefaultEditor) -> rustyline::Result<Prompt> {
     }
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let config_path = "config.toml";
     let config = config::read_config(config_path).with_context(|| format!("failed to read config at {config_path}."))?;
     let tools: Vec<Box<dyn Tool>> = vec![Box::new(ShellTool)];
@@ -74,7 +75,7 @@ fn main() -> Result<()> {
         agent.run_loop(
             prompt,
             &mut render
-        )?;
+        ).await?;
     }
 
     Ok(())
