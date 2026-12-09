@@ -37,7 +37,8 @@ fn read_prompt(rl: &mut DefaultEditor) -> rustyline::Result<Prompt> {
 async fn main() -> Result<()> {
     let config_path = "config.toml";
     let config = config::read_config(config_path).with_context(|| format!("failed to read config at {config_path}."))?;
-    let tools: Vec<Box<dyn Tool>> = vec![Box::new(ShellTool)];
+    let max_timeout_secs: u64 = 60; // TODO: move this to config or add timeout_secs as function paramter to bash tool
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(ShellTool {timeout: std::time::Duration::from_secs(max_timeout_secs)})];
     let client = Box::new(Endpoint::from_url(config.endpoint_url.clone()));
     let mut agent = Agent::new(
         config,
@@ -72,10 +73,15 @@ async fn main() -> Result<()> {
             _ => {}
         };
 
-        agent.run_loop(
-            prompt,
-            &mut render
-        ).await?;
+        tokio::select! {
+            result = agent.run_loop(
+                prompt,
+                &mut render
+            ) => result?,
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[interrupted]");
+            }
+        }
     }
 
     Ok(())

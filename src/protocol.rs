@@ -21,7 +21,7 @@ pub struct SummaryPart {
 pub struct FunctionCallOutput {
     #[serde(rename = "type")]
     kind: String,
-    call_id: String,
+    pub call_id: String,
     output: String
 }
 

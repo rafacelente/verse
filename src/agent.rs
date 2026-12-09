@@ -2,6 +2,7 @@ use crate::config;
 use crate::protocol;
 use crate::model_server::{ModelClient};
 use crate::events;
+use crate::protocol::FunctionCallOutput;
 
 use anyhow::{Context, Result, anyhow};
 
@@ -76,11 +77,26 @@ impl Agent {
         tool.execute(&args).await
     }
 
+    fn repair_history(&mut self) {
+        match self.context.history().last() {
+            Some(protocol::TurnItem::User(_)) => {
+                let len = self.context.history().len();
+                self.context.truncate_history(len - 1);
+            },
+            Some(protocol::TurnItem::Output(protocol::OutputItem::FunctionCall {call_id, .. })) => {
+                let output = FunctionCallOutput::from_call_id_and_output(call_id, "aborted");
+                self.context.append_to_history(protocol::TurnItem::FunctionOutput(output));
+            },
+            _ => {}
+        }
+    }
+
     pub async fn run_loop(
         &mut self,
         user_prompt: String,
         on_event: &mut dyn FnMut(events::AgentEvent)
     ) -> Result<()> {
+        self.repair_history(); // function calls get aborted output, unresponded user messages get rolledback
         let run_start = self.context.history().len();
         self.context.append_to_history(protocol::TurnItem::User(protocol::UserMessage {role: String::from("user"), content: user_prompt}));
         on_event(events::AgentEvent::AgentStart);
@@ -160,6 +176,7 @@ mod tests {
     }
 
     struct EchoTool;
+    struct InterruptedTool;
 
     #[async_trait]
     impl Tool for EchoTool {
@@ -174,6 +191,23 @@ mod tests {
         }
         async fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String> {
             Ok(args["text"].as_str().unwrap_or_default().to_string())
+        }
+    }
+
+    #[async_trait]
+    impl Tool for InterruptedTool {
+        fn name(&self) -> &str {"interrupted"}
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition { 
+                kind: "function".to_string(),
+                name: "interrupted".to_string(),
+                description: "function that is interrupted and doesn't return a function output".to_string(),
+                parameters: None
+            }
+        }
+        async fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+            std::future::pending::<()>().await;
+            Ok("hello".to_string())
         }
     }
 
@@ -192,7 +226,7 @@ mod tests {
             max_output_tokens: 100,
         };
         let client = MockClient {responses: Mutex::new(responses.into()) };
-        Agent::new(config, Box::new(client), vec![Box::new(EchoTool)])
+        Agent::new(config, Box::new(client), vec![Box::new(EchoTool), Box::new(InterruptedTool)])
     }
 
     #[tokio::test]
@@ -294,5 +328,31 @@ mod tests {
             AgentEvent::TurnEnd,
             AgentEvent::AgentEnd,
         ]);
+    }
+
+    #[tokio::test]
+    async fn run_failed_function_call_injects_aborted_response() {
+        let mut agent = test_agent(vec![
+            response(json!([
+                {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+                }])),
+        ]);
+        let mut events = Vec::new();
+        let duration = std::time::Duration::from_millis(50);
+        
+        let _ = tokio::time::timeout(duration, agent.run_loop("hi".to_string(), &mut |e| events.push(e))).await;
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::ToolCallStart {name: "interrupted".into(), args: r#"{"text": "hello"}"#.into()},
+        ]);
+        agent.run_loop("hi".to_string(), &mut |e| events.push(e)).await.unwrap();
+        assert!(matches!(agent.context.history().last(), Some(protocol::TurnItem::FunctionOutput(protocol::FunctionCallOutput { .. }))));
+        if let Some(protocol::TurnItem::FunctionOutput(protocol::FunctionCallOutput { call_id, .. })) = agent.context.history().last() {
+            assert_eq!(call_id.to_string(), "call_1".to_string());
+        }
+
     }
 }
