@@ -5,7 +5,7 @@ use crate::protocol::ToolDefinition;
 
 
 #[async_trait]
-pub trait Tool {
+pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn definition(&self) -> ToolDefinition;
     async fn execute(&self, args: &serde_json::Value) -> anyhow::Result<String>;

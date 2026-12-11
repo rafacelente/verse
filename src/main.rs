@@ -3,6 +3,8 @@ use rustyline::DefaultEditor;
 
 use anyhow::{Context, Result};
 
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use verse::agent::{Agent};
 use verse::config;
 use verse::events::{AgentEvent};
@@ -33,6 +35,22 @@ fn read_prompt(rl: &mut DefaultEditor) -> rustyline::Result<Prompt> {
     }
 }
 
+fn render(event: AgentEvent) {
+    match event {
+        AgentEvent::Reasoning { text } => {
+            println!("Reasoning {text}");
+        }
+        AgentEvent::AssistantMessageEnd {text } => {
+            println!("{text}");
+        }
+        AgentEvent::ToolCallStart { name, args } => println!("<running>: {name} with {args}"),
+        AgentEvent::ToolCallEnd { output, .. } => println!("{output}"),
+        AgentEvent::Error { message } => eprintln!("Error: {message}"),
+        AgentEvent::Interrupted => eprintln!("Interrupted."),
+        _ => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let config_path = "config.toml";
@@ -60,28 +78,30 @@ async fn main() -> Result<()> {
                 break;
             }
         };
-        let mut render = |event: AgentEvent| match event {
-            AgentEvent::Reasoning { text } => {
-                println!("Reasoning {text}");
-            }
-            AgentEvent::AssistantMessageEnd {text } => {
-                println!("{text}");
-            }
-            AgentEvent::ToolCallStart { name, args } => println!("<running>: {name} with {args}"),
-            AgentEvent::ToolCallEnd { output, .. } => println!("{output}"),
-            AgentEvent::Error { message } => eprintln!("Error: {message}"),
-            _ => {}
-        };
 
-        tokio::select! {
-            result = agent.run_loop(
-                prompt,
-                &mut render
-            ) => result?,
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n[interrupted]");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                let result = agent.run_loop(prompt, tx, cancel).await;
+                (agent, result)
+            }
+        });
+
+        loop {
+            tokio::select! {
+                event = rx.recv() => match event {
+                    Some(event) => render(event),
+                    None => break,
+                },
+                _ = tokio::signal::ctrl_c() => cancel.cancel()
             }
         }
+
+        let (returned, result) = task.await?;
+        agent = returned;
+        result?;
     }
 
     Ok(())

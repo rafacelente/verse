@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use url::Url;
 
 #[async_trait]
-pub trait ModelClient {
+pub trait ModelClient: Send + Sync {
     async fn sample(&self, payload: &Payload<'_>) -> anyhow::Result<ModelResponse>;
 }
 

@@ -19,5 +19,6 @@ pub enum AgentEvent {
     },
     TurnEnd,
     AgentEnd,
+    Interrupted,
     Error { message: String },
 }
