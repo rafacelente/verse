@@ -9,7 +9,6 @@ pub struct Config {
     pub endpoint_url: Url,
     pub max_context_length: u32,
     pub max_output_tokens: u32,
-
 }
 
 pub fn read_config(path: &str) -> Result<Config> {

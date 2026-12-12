@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::ops::Range;
+
 use crate::config;
 use crate::events::{AgentEvent};
 use crate::protocol::{self, ItemKind, OutputItem, ToolDefinition};
@@ -31,6 +34,67 @@ impl AgentContext {
     }
     pub fn truncate_history(&mut self, n: usize) {
         self.history.truncate(n)
+    }
+}
+
+pub struct SystemPrompt {
+    path: Option<PathBuf>,
+    raw_system_prompt: String,
+    size: usize,
+}
+
+impl SystemPrompt {
+    fn from_path(path: PathBuf) -> Self {
+        if let Ok(content) = std::fs::read_to_string(path.clone()) {
+            let content_len = content.len();
+            Self {
+                path: Some(path),
+                raw_system_prompt: content,
+                size: content_len,
+            }
+        }
+        else {
+            Self {
+                path: Some(path),
+                raw_system_prompt: "".to_string(),
+                size: 0usize,
+            }
+        }
+    }
+
+    fn from_str(content: String) -> Self {
+        let size = content.len();
+        Self {
+            path: None,
+            raw_system_prompt: content,
+            size: size.into(),
+        }
+    }
+
+    fn find_placeholders(&self) -> Vec<(Range<usize>, String)> {
+        let s = &self.raw_system_prompt;
+        let bytes = s.as_bytes();
+        let mut placeholders = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut i = 0;
+
+        while i + 1 < bytes.len() {
+            match (bytes[i], bytes[i+1]) {
+                (b'{', b'{') => {
+                    stack.push(i + 2);
+                    i += 2;
+                },
+                (b'}', b'}') => {
+                    if let Some(start) = stack.pop() {
+                        placeholders.push((start..i, s[start..i].to_string()));
+                    }
+                    i += 2;
+                },
+                _ => {i += 1}
+            }
+        }
+        placeholders.sort_by_key(|(range, _)| range.start);
+        placeholders
     }
 }
 
@@ -493,6 +557,18 @@ mod tests {
             AgentEvent::AgentEnd,
         ]);
         assert_eq!(agent.context.history().len(), 0);
+    }
+
+    #[test]
+    fn test_find_placeholders() {
+        let test_system_prompt = SystemPrompt::from_str("
+            Hello hello hello {{cwd}} {{test}}, how are you {{leklek}}
+        ".to_string());
+
+        let result = test_system_prompt.find_placeholders();
+        let names: Vec<&str> = result.iter().map(|(_, name)| name.as_str()).collect();
+        
+        assert_eq!(names, vec!["cwd", "test", "leklek"]);
     }
 
 
