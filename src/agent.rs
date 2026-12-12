@@ -1,14 +1,13 @@
 use crate::config;
 use crate::events::{AgentEvent};
-use crate::protocol;
-use crate::model_server::{ModelClient};
+use crate::protocol::{self, ItemKind, OutputItem, ToolDefinition};
+use crate::tools::{Tool};
+use crate::model_server::{StreamUpdate, ModelClient};
 use crate::protocol::FunctionCallOutput;
 
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-use crate::{protocol::ToolDefinition, tools::{Tool}};
 
 
 pub struct AgentContext {
@@ -60,14 +59,33 @@ impl Agent {
         }
     }
 
-    async fn sample(&self) -> Result<protocol::ModelResponse> {
+    async fn sample(&self, events: &mpsc::UnboundedSender<AgentEvent>) -> Result<protocol::ModelResponse> {
         let payload = protocol::Payload {
             model: &self.config.model_path, 
             input: self.context.history(), 
             tools: &self.tool_definitions,
             max_output_tokens: self.config.max_output_tokens,
+            stream: true,
         };
-        self.client.sample(&payload).await
+        let mut on_delta = |delta: StreamUpdate| {
+            let event = match delta {
+                StreamUpdate::ItemStarted(ItemKind::Message) => AgentEvent::AssistantMessageStart,
+                StreamUpdate::ItemStarted(ItemKind::Reasoning) => AgentEvent::ReasoningStart,
+                StreamUpdate::Text(text) => AgentEvent::AssistantMessageDelta { text },
+                StreamUpdate::Reasoning(text) => AgentEvent::ReasoningDelta { text },
+                StreamUpdate::ItemDone(OutputItem::Message {content, ..}) => {
+                    let text = content.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+                    AgentEvent::AssistantMessageEnd { text }
+                },
+                StreamUpdate::ItemDone(OutputItem::Reasoning {summary, ..}) => {
+                    let text = summary.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+                    AgentEvent::ReasoningEnd { text }
+                },
+                StreamUpdate::ItemStarted(ItemKind::Other) | StreamUpdate::ItemDone(OutputItem::FunctionCall { .. }) => return,
+            };
+            let _ = events.send(event);
+        };
+        self.client.sample(&payload, &mut on_delta).await
     }
 
     async fn run_tool(&self, name: &str, arguments: &str) -> Result<String> {
@@ -107,7 +125,7 @@ impl Agent {
         'run: loop {
             emit(AgentEvent::TurnStart);
             let sampled = tokio::select! {
-                response = self.sample() => Some(response),
+                response = self.sample(&events) => Some(response),
                 _ = cancel.cancelled() => None,
             };
 
@@ -131,43 +149,29 @@ impl Agent {
                 }
             };
 
-
             let outputs = response.output;
             let last_is_function = matches!(outputs.last(), Some(protocol::OutputItem::FunctionCall { .. }));
             for output in outputs {
                 self.context.append_to_history(protocol::TurnItem::Output(output.clone()));
-                match &output {
-                    protocol::OutputItem::Message {reasoning, content, .. } => {
-                        if let Some(reasoning) = reasoning {
-                            emit(AgentEvent::Reasoning {text: reasoning.clone()});
-                        }
-                        let text = content.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
-                        emit(AgentEvent::AssistantMessageEnd { text });
-                    }
-                    protocol::OutputItem::Reasoning {summary, .. } => {
-                        let text = summary.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
-                        emit(AgentEvent::Reasoning { text });
-                    }
-                    protocol::OutputItem::FunctionCall {call_id, name, arguments, ..} => {
-                        emit(AgentEvent::ToolCallStart { name: name.clone(), args: arguments.clone() });
-                        let finished = tokio::select! {
-                            result = self.run_tool(name, arguments) => Some(result),
-                            _ = cancel.cancelled() => None,
-                        };
-                        let (result, is_err) = match &finished {
-                            Some(Ok(output)) => (output.clone(), false),
-                            Some(Err(err)) => (format!("ERROR: {err:#}"), true),
-                            None => ("aborted".to_string(), true)
-                        };
-                        let function_call_output = protocol::FunctionCallOutput::from_call_id_and_output(call_id, &result);
-                        emit(AgentEvent::ToolCallEnd { name: name.clone(), output: result.clone(), is_error: is_err });
-                        self.context.append_to_history(protocol::TurnItem::FunctionOutput(function_call_output));
+                if let protocol::OutputItem::FunctionCall {call_id, name, arguments, ..} = &output {
+                    emit(AgentEvent::ToolCallStart { name: name.clone(), args: arguments.clone() });
+                    let finished = tokio::select! {
+                        result = self.run_tool(name, arguments) => Some(result),
+                        _ = cancel.cancelled() => None,
+                    };
+                    let (result, is_err) = match &finished {
+                        Some(Ok(output)) => (output.clone(), false),
+                        Some(Err(err)) => (format!("ERROR: {err:#}"), true),
+                        None => ("aborted".to_string(), true)
+                    };
+                    let function_call_output = protocol::FunctionCallOutput::from_call_id_and_output(call_id, &result);
+                    emit(AgentEvent::ToolCallEnd { name: name.clone(), output: result.clone(), is_error: is_err });
+                    self.context.append_to_history(protocol::TurnItem::FunctionOutput(function_call_output));
 
-                        if finished.is_none() {
-                            emit(AgentEvent::Interrupted);
-                            emit(AgentEvent::TurnEnd);
-                            break 'run
-                        }
+                    if finished.is_none() {
+                        emit(AgentEvent::Interrupted);
+                        emit(AgentEvent::TurnEnd);
+                        break 'run
                     }
                 }
             }
@@ -183,7 +187,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{self, AgentEvent};
+    use crate::events::{AgentEvent};
     use async_trait::async_trait;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -193,14 +197,36 @@ mod tests {
         responses: Mutex<VecDeque<protocol::ModelResponse>>,
     }
 
+    struct HangingClient;
+
     #[async_trait]
     impl ModelClient for MockClient {
-        async fn sample(&self, _payload: &protocol::Payload<'_>) -> anyhow::Result<protocol::ModelResponse> {
-            self.responses
+        async fn sample(&self, _payload: &protocol::Payload<'_>, on_delta: &mut (dyn FnMut(StreamUpdate) + Send)) -> anyhow::Result<protocol::ModelResponse> {
+            let response = self.responses
                 .lock()
                 .unwrap()
                 .pop_front()
-                .ok_or_else(|| anyhow!("mock ran out of responses"))
+                .ok_or_else(|| anyhow!("mock ran out of responses"))?;
+
+            for item in &response.output {
+                let kind = match item {
+                    OutputItem::Message {..} => ItemKind::Message,
+                    OutputItem::Reasoning {..} => ItemKind::Reasoning,
+                    OutputItem::FunctionCall { .. } => ItemKind::Other,
+                };
+                on_delta(StreamUpdate::ItemStarted(kind));
+                on_delta(StreamUpdate::ItemDone(item.clone()));
+            }
+            Ok(response)
+        }
+    }
+
+    #[async_trait]
+    impl ModelClient for HangingClient {
+        async fn sample(&self, _payload: &protocol::Payload<'_>, on_delta: &mut (dyn FnMut(StreamUpdate) + Send)) -> anyhow::Result<protocol::ModelResponse> {
+            on_delta(StreamUpdate::ItemStarted(ItemKind::Message));
+            on_delta(StreamUpdate::Text("par".to_string()));
+            std::future::pending().await
         }
     }
 
@@ -258,6 +284,16 @@ mod tests {
         Agent::new(config, Box::new(client), vec![Box::new(EchoTool), Box::new(InterruptedTool)])
     }
 
+    fn agent_with_client(client: Box<dyn ModelClient>) -> Agent {
+        let config = config::Config {
+            model_path: "mock".into(),
+            endpoint_url: "http://localhost".parse().unwrap(),
+            max_context_length: 1000,
+            max_output_tokens: 100,
+        };
+        Agent::new(config, client, vec![])
+    }
+
     async fn run(agent: &mut Agent, prompt: &str, cancel: Option<CancellationToken>) -> Vec<AgentEvent> {
         let cancel = cancel.unwrap_or_default();
         let mut events = Vec::new();
@@ -290,6 +326,7 @@ mod tests {
             AgentEvent::ToolCallEnd { name: "echo".into(), output: "hello".into(), is_error: false },
             AgentEvent::TurnEnd,
             AgentEvent::TurnStart,
+            AgentEvent::AssistantMessageStart,
             AgentEvent::AssistantMessageEnd { text: "done".into() },
             AgentEvent::TurnEnd,
             AgentEvent::AgentEnd,
@@ -360,6 +397,7 @@ mod tests {
             AgentEvent::ToolCallEnd { name: "unknown_tool".into(), output: "ERROR: unknown tool unknown_tool".into(), is_error: true },
             AgentEvent::TurnEnd,
             AgentEvent::TurnStart,
+            AgentEvent::AssistantMessageStart,
             AgentEvent::AssistantMessageEnd { text: "done".into() },
             AgentEvent::TurnEnd,
             AgentEvent::AgentEnd,
@@ -418,17 +456,44 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         cancel.cancel();
 
-        let events_result = task.await;
-
-        if let Some(last_four) = events_result.unwrap().last_chunk::<4>() {
-            assert_eq!(vec![
-                AgentEvent::ToolCallEnd {name: "interrupted".to_string(), output: "aborted".to_string(), is_error: true},
-                AgentEvent::Interrupted,
-                AgentEvent::TurnEnd,
-                AgentEvent::AgentEnd,
-            ],
-            last_four)
-        }
+        let events = task.await.unwrap();
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::ToolCallStart {name: "interrupted".into(), args: r#"{"text": "hello"}"#.into()},
+            AgentEvent::ToolCallEnd {name: "interrupted".into(), output: "aborted".into(), is_error: true},
+            AgentEvent::Interrupted,
+            AgentEvent::TurnEnd,
+            AgentEvent::AgentEnd,
+        ]);
 
     }
+
+    #[tokio::test]
+    async fn cancel_during_a_request_rolls_back_the_prompt() {
+        let mut agent = agent_with_client(Box::new(HangingClient));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                let events = run(&mut agent, "hi", Some(cancel)).await;
+                (agent, events)
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel.cancel();
+        let (agent, events) = task.await.unwrap();
+        assert_eq!(events, vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart,
+            AgentEvent::AssistantMessageStart,
+            AgentEvent::AssistantMessageDelta { text: "par".into() },
+            AgentEvent::Interrupted,
+            AgentEvent::TurnEnd,
+            AgentEvent::AgentEnd,
+        ]);
+        assert_eq!(agent.context.history().len(), 0);
+    }
+
+
 }

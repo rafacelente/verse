@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 
@@ -37,16 +39,30 @@ fn read_prompt(rl: &mut DefaultEditor) -> rustyline::Result<Prompt> {
 
 fn render(event: AgentEvent) {
     match event {
-        AgentEvent::Reasoning { text } => {
-            println!("Reasoning {text}");
+        AgentEvent::ReasoningStart => {
+            println!("\n--------------- Reasoning Start ------------------------")
         }
-        AgentEvent::AssistantMessageEnd {text } => {
-            println!("{text}");
+        AgentEvent::ReasoningEnd { .. } => {
+            println!("\n---------------- Reasoning End -------------------------");
+        },
+        AgentEvent::ReasoningDelta { text } => {
+            print!("{text}");
+            let _ = io::stdout().flush();
+        },
+        AgentEvent::AssistantMessageStart => {
+            println!("\n------------------ Message Start -------------------");
+        },
+        AgentEvent::AssistantMessageEnd {..} => {
+            println!("\n---------------- Message End ---------------------");
+        },
+        AgentEvent::AssistantMessageDelta { text } => {
+            print!("{text}");
+            let _ = io::stdout().flush();
         }
         AgentEvent::ToolCallStart { name, args } => println!("<running>: {name} with {args}"),
         AgentEvent::ToolCallEnd { output, .. } => println!("{output}"),
-        AgentEvent::Error { message } => eprintln!("Error: {message}"),
-        AgentEvent::Interrupted => eprintln!("Interrupted."),
+        AgentEvent::Error { message } => eprintln!("\nError: {message}"),
+        AgentEvent::Interrupted => eprintln!("\nInterrupted."),
         _ => {}
     }
 }

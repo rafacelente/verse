@@ -3,10 +3,15 @@ pub enum AgentEvent {
     AgentStart,
     TurnStart,
     AssistantMessageStart,
+    AssistantMessageDelta {text: String},
     AssistantMessageEnd {
         text: String,
     },
-    Reasoning {
+    ReasoningStart,
+    ReasoningDelta {
+        text: String,
+    },
+    ReasoningEnd {
         text: String
     },
     ToolCallStart {
