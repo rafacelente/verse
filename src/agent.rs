@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::config;
 use crate::events::{AgentEvent};
 use crate::protocol::{self, ItemKind, OutputItem, ToolDefinition};
@@ -34,12 +36,39 @@ impl AgentContext {
     }
 }
 
+pub struct SystemPrompt {
+    text: String,
+}
+
+impl SystemPrompt {
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self {text: text.into()}
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read system prompt at {}", path.display()))?;
+        Ok (Self {text})
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Default for SystemPrompt {
+    fn default() -> Self {
+        Self::from_text(include_str!("prompts/system_prompt.md"))
+    }
+}
+
 pub struct Agent {
     config: config::Config,
     client: Box<dyn ModelClient>,
     tools: Vec<Box<dyn Tool>>,
     tool_definitions: Vec<ToolDefinition>,
     context: AgentContext,
+    system_prompt: SystemPrompt
 }
 
 impl Agent {
@@ -47,6 +76,7 @@ impl Agent {
         config: config::Config,
         client: Box<dyn ModelClient>,
         tools: Vec<Box<dyn Tool>>,
+        system_prompt: SystemPrompt
     ) -> Self {
         let tool_definitions = tools.iter().map(|t| t.definition()).collect();
         let agent_context = AgentContext::new();
@@ -55,7 +85,8 @@ impl Agent {
             client,
             tools,
             tool_definitions,
-            context: agent_context
+            context: agent_context,
+            system_prompt: system_prompt,
         }
     }
 
@@ -66,6 +97,7 @@ impl Agent {
             tools: &self.tool_definitions,
             max_output_tokens: self.config.max_output_tokens,
             stream: true,
+            instructions: self.system_prompt.text()
         };
         let mut on_delta = |delta: StreamUpdate| {
             let event = match delta {
@@ -279,9 +311,10 @@ mod tests {
             endpoint_url: "http://localhost".parse().unwrap(),
             max_context_length: 1000,
             max_output_tokens: 100,
+            system_prompt_path: None,
         };
         let client = MockClient {responses: Mutex::new(responses.into()) };
-        Agent::new(config, Box::new(client), vec![Box::new(EchoTool), Box::new(InterruptedTool)])
+        Agent::new(config, Box::new(client), vec![Box::new(EchoTool), Box::new(InterruptedTool)], SystemPrompt::from_text("Hello"))
     }
 
     fn agent_with_client(client: Box<dyn ModelClient>) -> Agent {
@@ -290,8 +323,9 @@ mod tests {
             endpoint_url: "http://localhost".parse().unwrap(),
             max_context_length: 1000,
             max_output_tokens: 100,
+            system_prompt_path: None,
         };
-        Agent::new(config, client, vec![])
+        Agent::new(config, client, vec![], SystemPrompt::from_text("Hello"))
     }
 
     async fn run(agent: &mut Agent, prompt: &str, cancel: Option<CancellationToken>) -> Vec<AgentEvent> {

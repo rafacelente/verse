@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use verse::agent::{Agent};
+use verse::agent::{Agent, SystemPrompt};
 use verse::config;
 use verse::events::{AgentEvent};
 use verse::tools::{ShellTool, Tool};
@@ -73,11 +73,13 @@ async fn main() -> Result<()> {
     let config = config::read_config(config_path).with_context(|| format!("failed to read config at {config_path}."))?;
     let max_timeout_secs: u64 = 60; // TODO: move this to config or add timeout_secs as function paramter to bash tool
     let tools: Vec<Box<dyn Tool>> = vec![Box::new(ShellTool {timeout: std::time::Duration::from_secs(max_timeout_secs)})];
+    let system_prompt = SystemPrompt::default();
     let client = Box::new(Endpoint::from_url(config.endpoint_url.clone()));
     let mut agent = Agent::new(
         config,
         client,
         tools,
+        system_prompt
     );
 
     let mut rl = DefaultEditor::new()?;

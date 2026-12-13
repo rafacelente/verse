@@ -137,6 +137,7 @@ pub struct Payload<'a> {
     pub tools: &'a [ToolDefinition],
     pub max_output_tokens: u32,
     pub stream: bool,
+    pub instructions: &'a str,
 }
 
 
