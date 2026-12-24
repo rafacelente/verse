@@ -75,12 +75,10 @@ impl SessionWriter {
         let path = dir.join(format!("{id}.jsonl"));
         let lines = read_session(&path).await?;
         let restored = active_path(lines)?;
-        let file = File::from_std(
-            OpenOptions::new()
+        let file = tokio::fs::OpenOptions::new()
                 .append(true)
                 .open(&path)
-                .with_context(|| format!("failed to resume session {id}"))?,
-        );
+                .await?;
 
         Ok((Self { file, path }, restored))
     }
