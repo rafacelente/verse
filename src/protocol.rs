@@ -1,12 +1,12 @@
-use serde::{Serialize, Deserialize};
-use std::{path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ContentPart {
     #[serde(rename = "type")]
     kind: String,
     pub text: String,
-    annotations: Vec<String>
+    annotations: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -21,7 +21,7 @@ pub struct FunctionCallOutput {
     #[serde(rename = "type")]
     kind: String,
     pub call_id: String,
-    output: String
+    output: String,
 }
 
 impl FunctionCallOutput {
@@ -33,7 +33,6 @@ impl FunctionCallOutput {
         }
     }
 }
-
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type")]
@@ -62,8 +61,8 @@ pub enum OutputItem {
         id: String,
         summary: Vec<SummaryPart>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        encrypted_content: Option<String>
-    }
+        encrypted_content: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -74,7 +73,6 @@ pub enum ItemKind {
     #[serde(other)]
     Other,
 }
-
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ModelResponse {
@@ -117,15 +115,15 @@ pub struct ToolDefinition {
 #[serde(tag = "type")]
 pub enum StreamEvent {
     #[serde(rename = "response.output_text.delta")]
-    OutputTextDelta {delta: String},
+    OutputTextDelta { delta: String },
     #[serde(rename = "response.reasoning_summary_text.delta")]
-    ReasoningDelta {delta: String},
+    ReasoningDelta { delta: String },
     #[serde(rename = "response.completed")]
-    Completed {response: ModelResponse},
+    Completed { response: ModelResponse },
     #[serde(rename = "response.output_item.added")]
-    OutputItemAdded {item: ItemKind},
+    OutputItemAdded { item: ItemKind },
     #[serde(rename = "response.output_item.done")]
-    OutputItemDone {item: OutputItem},
+    OutputItemDone { item: OutputItem },
     #[serde(other)]
     Other,
 }
@@ -140,7 +138,6 @@ pub struct Payload<'a> {
     pub instructions: &'a str,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,10 +147,15 @@ mod tests {
 
     #[test]
     fn parses_item_done_with_full_item() {
-        let parsed = event(r#"{"type": "response.output_item.done", "output_index": 1,
+        let parsed = event(
+            r#"{"type": "response.output_item.done", "output_index": 1,
             "item": {"id": "msg_1", "role": "assistant", "status": "completed", "type": "message",
-                "content": [{"annotations": [], "logprobs": [], "text": "Hey!", "type": "output_text"}]}}"#);
-        let StreamEvent::OutputItemDone { item: OutputItem::Message { content, .. } } = parsed else {
+                "content": [{"annotations": [], "logprobs": [], "text": "Hey!", "type": "output_text"}]}}"#,
+        );
+        let StreamEvent::OutputItemDone {
+            item: OutputItem::Message { content, .. },
+        } = parsed
+        else {
             panic!("expected a finished message, got {parsed:?}");
         };
         assert_eq!(content[0].text, "Hey!");
@@ -161,9 +163,16 @@ mod tests {
 
     #[test]
     fn parses_item_added_with_a_partial_item() {
-        let parsed = event(r#"{"type": "response.output_item.added", "output_index": 0,
-            "item": {"id": "rs_1", "summary": [], "type": "reasoning"}}"#);
-        assert!(matches!(parsed, StreamEvent::OutputItemAdded { item: ItemKind::Reasoning }));
+        let parsed = event(
+            r#"{"type": "response.output_item.added", "output_index": 0,
+            "item": {"id": "rs_1", "summary": [], "type": "reasoning"}}"#,
+        );
+        assert!(matches!(
+            parsed,
+            StreamEvent::OutputItemAdded {
+                item: ItemKind::Reasoning
+            }
+        ));
     }
 
     #[test]

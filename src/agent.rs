@@ -1,38 +1,89 @@
 use std::path::Path;
 
 use crate::config;
-use crate::events::{AgentEvent};
-use crate::protocol::{self, ItemKind, OutputItem, ToolDefinition};
-use crate::tools::{Tool};
-use crate::model_server::{StreamUpdate, ModelClient};
+use crate::events::AgentEvent;
+use crate::model_server::{ModelClient, StreamUpdate};
 use crate::protocol::FunctionCallOutput;
+use crate::protocol::{self, ItemKind, OutputItem, ToolDefinition, TurnItem};
+use crate::session::{RestoredPath, SessionLine, SessionWriter};
+use crate::tools::Tool;
 
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-
 pub struct AgentContext {
-    history: Vec<protocol::TurnItem>
+    history: Vec<TurnItem>,
+    ids: Vec<u64>,
+    session_writer: Option<SessionWriter>,
+    next_id: u64,
 }
 impl AgentContext {
-    fn new() -> Self {
-        Self {history: Vec::new()}
+    pub fn new(session_writer: Option<SessionWriter>) -> Self {
+        Self {
+            history: Vec::new(),
+            ids: Vec::new(),
+            session_writer,
+            next_id: 1u64,
+        }
     }
-    pub fn history(&self) -> &[protocol::TurnItem] {
+
+    pub fn from_history(
+        restored_path: RestoredPath,
+        session_writer: Option<SessionWriter>,
+    ) -> Self {
+        Self {
+            history: restored_path.history,
+            ids: restored_path.ids,
+            session_writer,
+            next_id: restored_path.next_id,
+        }
+    }
+
+    pub fn history(&self) -> &[TurnItem] {
         &self.history
     }
-    pub fn set_history(&mut self, history: Vec<protocol::TurnItem>) {
-        self.history = history;
-    }
-    pub fn extend_history(&mut self, history: Vec<protocol::TurnItem>) {
-        self.history.extend(history);
-    }
-    pub fn append_to_history(&mut self, turn: protocol::TurnItem) {
+
+    async fn append_to_history(&mut self, turn: TurnItem) -> Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let parent = self.ids.last().copied();
+        if let Some(writer) = &mut self.session_writer {
+            writer
+                .append(&SessionLine::Entry {
+                    id,
+                    parent,
+                    item: &turn,
+                })
+                .await?;
+        }
         self.history.push(turn);
+        self.ids.push(id);
+        Ok(())
     }
-    pub fn truncate_history(&mut self, n: usize) {
-        self.history.truncate(n)
+
+    fn truncate_history(&mut self, n: usize) {
+        self.history.truncate(n);
+        self.ids.truncate(n);
+    }
+
+    async fn repair_history(&mut self) -> Result<()> {
+        match self.history().last() {
+            Some(protocol::TurnItem::User(_)) => {
+                let len = self.history().len();
+                self.truncate_history(len - 1);
+            }
+            Some(protocol::TurnItem::Output(protocol::OutputItem::FunctionCall {
+                call_id,
+                ..
+            })) => {
+                let output = FunctionCallOutput::from_call_id_and_output(call_id, "aborted");
+                self.append_to_history(protocol::TurnItem::FunctionOutput(output))
+                    .await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -42,13 +93,13 @@ pub struct SystemPrompt {
 
 impl SystemPrompt {
     pub fn from_text(text: impl Into<String>) -> Self {
-        Self {text: text.into()}
+        Self { text: text.into() }
     }
 
     pub fn from_path(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read system prompt at {}", path.display()))?;
-        Ok (Self {text})
+        Ok(Self { text })
     }
 
     pub fn text(&self) -> &str {
@@ -67,37 +118,40 @@ pub struct Agent {
     client: Box<dyn ModelClient>,
     tools: Vec<Box<dyn Tool>>,
     tool_definitions: Vec<ToolDefinition>,
-    context: AgentContext,
-    system_prompt: SystemPrompt
+    pub context: AgentContext,
+    system_prompt: SystemPrompt,
 }
 
 impl Agent {
-    pub fn new(
+    pub async fn new(
         config: config::Config,
         client: Box<dyn ModelClient>,
         tools: Vec<Box<dyn Tool>>,
-        system_prompt: SystemPrompt
-    ) -> Self {
+        system_prompt: SystemPrompt,
+        agent_context: AgentContext,
+    ) -> Result<Self> {
         let tool_definitions = tools.iter().map(|t| t.definition()).collect();
-        let agent_context = AgentContext::new();
-        Self {
+        Ok(Self {
             config,
             client,
             tools,
             tool_definitions,
             context: agent_context,
-            system_prompt: system_prompt,
-        }
+            system_prompt,
+        })
     }
 
-    async fn sample(&self, events: &mpsc::UnboundedSender<AgentEvent>) -> Result<protocol::ModelResponse> {
+    async fn sample(
+        &self,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<protocol::ModelResponse> {
         let payload = protocol::Payload {
-            model: &self.config.model_path, 
-            input: self.context.history(), 
+            model: &self.config.model_path,
+            input: self.context.history(),
             tools: &self.tool_definitions,
             max_output_tokens: self.config.max_output_tokens,
             stream: true,
-            instructions: self.system_prompt.text()
+            instructions: self.system_prompt.text(),
         };
         let mut on_delta = |delta: StreamUpdate| {
             let event = match delta {
@@ -105,15 +159,24 @@ impl Agent {
                 StreamUpdate::ItemStarted(ItemKind::Reasoning) => AgentEvent::ReasoningStart,
                 StreamUpdate::Text(text) => AgentEvent::AssistantMessageDelta { text },
                 StreamUpdate::Reasoning(text) => AgentEvent::ReasoningDelta { text },
-                StreamUpdate::ItemDone(OutputItem::Message {content, ..}) => {
-                    let text = content.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+                StreamUpdate::ItemDone(OutputItem::Message { content, .. }) => {
+                    let text = content
+                        .iter()
+                        .map(|p| p.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     AgentEvent::AssistantMessageEnd { text }
-                },
-                StreamUpdate::ItemDone(OutputItem::Reasoning {summary, ..}) => {
-                    let text = summary.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+                }
+                StreamUpdate::ItemDone(OutputItem::Reasoning { summary, .. }) => {
+                    let text = summary
+                        .iter()
+                        .map(|p| p.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     AgentEvent::ReasoningEnd { text }
-                },
-                StreamUpdate::ItemStarted(ItemKind::Other) | StreamUpdate::ItemDone(OutputItem::FunctionCall { .. }) => return,
+                }
+                StreamUpdate::ItemStarted(ItemKind::Other)
+                | StreamUpdate::ItemDone(OutputItem::FunctionCall { .. }) => return,
             };
             let _ = events.send(event);
         };
@@ -121,26 +184,14 @@ impl Agent {
     }
 
     async fn run_tool(&self, name: &str, arguments: &str) -> Result<String> {
-        let tool = self.tools.iter()
+        let tool = self
+            .tools
+            .iter()
             .find(|t| t.name() == name)
             .ok_or_else(|| anyhow!("unknown tool {name}"))?;
         let args = serde_json::from_str(arguments)
             .with_context(|| format!("invalid arguments for tool {name}"))?;
         tool.execute(&args).await
-    }
-
-    fn repair_history(&mut self) {
-        match self.context.history().last() {
-            Some(protocol::TurnItem::User(_)) => {
-                let len = self.context.history().len();
-                self.context.truncate_history(len - 1);
-            },
-            Some(protocol::TurnItem::Output(protocol::OutputItem::FunctionCall {call_id, .. })) => {
-                let output = FunctionCallOutput::from_call_id_and_output(call_id, "aborted");
-                self.context.append_to_history(protocol::TurnItem::FunctionOutput(output));
-            },
-            _ => {}
-        }
     }
 
     pub async fn run_loop(
@@ -149,10 +200,17 @@ impl Agent {
         events: mpsc::UnboundedSender<AgentEvent>,
         cancel: CancellationToken,
     ) -> Result<()> {
-        let emit = |event: AgentEvent| {let _ = events.send(event);};
-        self.repair_history(); // function calls get aborted output, unresponded user messages get rolledback
+        let emit = |event: AgentEvent| {
+            let _ = events.send(event);
+        };
+        self.context.repair_history().await?; // function calls get aborted output, unresponded user messages get rolledback
         let run_start = self.context.history().len();
-        self.context.append_to_history(protocol::TurnItem::User(protocol::UserMessage {role: String::from("user"), content: user_prompt}));
+        self.context
+            .append_to_history(protocol::TurnItem::User(protocol::UserMessage {
+                role: String::from("user"),
+                content: user_prompt,
+            }))
+            .await?;
         emit(AgentEvent::AgentStart);
         'run: loop {
             emit(AgentEvent::TurnStart);
@@ -167,10 +225,12 @@ impl Agent {
                     if self.context.history().len() == run_start + 1 {
                         self.context.truncate_history(run_start);
                     }
-                    emit(AgentEvent::Error {message: format!("{err:#}")});
+                    emit(AgentEvent::Error {
+                        message: format!("{err:#}"),
+                    });
                     emit(AgentEvent::TurnEnd);
                     break;
-                },
+                }
                 None => {
                     if self.context.history().len() == run_start + 1 {
                         self.context.truncate_history(run_start);
@@ -182,11 +242,25 @@ impl Agent {
             };
 
             let outputs = response.output;
-            let last_is_function = matches!(outputs.last(), Some(protocol::OutputItem::FunctionCall { .. }));
+            let last_is_function = matches!(
+                outputs.last(),
+                Some(protocol::OutputItem::FunctionCall { .. })
+            );
             for output in outputs {
-                self.context.append_to_history(protocol::TurnItem::Output(output.clone()));
-                if let protocol::OutputItem::FunctionCall {call_id, name, arguments, ..} = &output {
-                    emit(AgentEvent::ToolCallStart { name: name.clone(), args: arguments.clone() });
+                self.context
+                    .append_to_history(protocol::TurnItem::Output(output.clone()))
+                    .await?;
+                if let protocol::OutputItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } = &output
+                {
+                    emit(AgentEvent::ToolCallStart {
+                        name: name.clone(),
+                        args: arguments.clone(),
+                    });
                     let finished = tokio::select! {
                         result = self.run_tool(name, arguments) => Some(result),
                         _ = cancel.cancelled() => None,
@@ -194,32 +268,40 @@ impl Agent {
                     let (result, is_err) = match &finished {
                         Some(Ok(output)) => (output.clone(), false),
                         Some(Err(err)) => (format!("ERROR: {err:#}"), true),
-                        None => ("aborted".to_string(), true)
+                        None => ("aborted".to_string(), true),
                     };
-                    let function_call_output = protocol::FunctionCallOutput::from_call_id_and_output(call_id, &result);
-                    emit(AgentEvent::ToolCallEnd { name: name.clone(), output: result.clone(), is_error: is_err });
-                    self.context.append_to_history(protocol::TurnItem::FunctionOutput(function_call_output));
+                    let function_call_output =
+                        protocol::FunctionCallOutput::from_call_id_and_output(call_id, &result);
+                    emit(AgentEvent::ToolCallEnd {
+                        name: name.clone(),
+                        output: result.clone(),
+                        is_error: is_err,
+                    });
+                    self.context
+                        .append_to_history(protocol::TurnItem::FunctionOutput(function_call_output))
+                        .await?;
 
                     if finished.is_none() {
                         emit(AgentEvent::Interrupted);
                         emit(AgentEvent::TurnEnd);
-                        break 'run
+                        break 'run;
                     }
                 }
             }
             emit(AgentEvent::TurnEnd);
-            if !last_is_function {break;}
+            if !last_is_function {
+                break;
+            }
         }
         emit(AgentEvent::AgentEnd);
         Ok(())
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{AgentEvent};
+    use crate::events::AgentEvent;
     use async_trait::async_trait;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -233,8 +315,13 @@ mod tests {
 
     #[async_trait]
     impl ModelClient for MockClient {
-        async fn sample(&self, _payload: &protocol::Payload<'_>, on_delta: &mut (dyn FnMut(StreamUpdate) + Send)) -> anyhow::Result<protocol::ModelResponse> {
-            let response = self.responses
+        async fn sample(
+            &self,
+            _payload: &protocol::Payload<'_>,
+            on_delta: &mut (dyn FnMut(StreamUpdate) + Send),
+        ) -> anyhow::Result<protocol::ModelResponse> {
+            let response = self
+                .responses
                 .lock()
                 .unwrap()
                 .pop_front()
@@ -242,8 +329,8 @@ mod tests {
 
             for item in &response.output {
                 let kind = match item {
-                    OutputItem::Message {..} => ItemKind::Message,
-                    OutputItem::Reasoning {..} => ItemKind::Reasoning,
+                    OutputItem::Message { .. } => ItemKind::Message,
+                    OutputItem::Reasoning { .. } => ItemKind::Reasoning,
                     OutputItem::FunctionCall { .. } => ItemKind::Other,
                 };
                 on_delta(StreamUpdate::ItemStarted(kind));
@@ -255,7 +342,11 @@ mod tests {
 
     #[async_trait]
     impl ModelClient for HangingClient {
-        async fn sample(&self, _payload: &protocol::Payload<'_>, on_delta: &mut (dyn FnMut(StreamUpdate) + Send)) -> anyhow::Result<protocol::ModelResponse> {
+        async fn sample(
+            &self,
+            _payload: &protocol::Payload<'_>,
+            on_delta: &mut (dyn FnMut(StreamUpdate) + Send),
+        ) -> anyhow::Result<protocol::ModelResponse> {
             on_delta(StreamUpdate::ItemStarted(ItemKind::Message));
             on_delta(StreamUpdate::Text("par".to_string()));
             std::future::pending().await
@@ -267,9 +358,11 @@ mod tests {
 
     #[async_trait]
     impl Tool for EchoTool {
-        fn name(&self) -> &str {"echo"}
+        fn name(&self) -> &str {
+            "echo"
+        }
         fn definition(&self) -> ToolDefinition {
-            ToolDefinition { 
+            ToolDefinition {
                 kind: "function".to_string(),
                 name: "echo".to_string(),
                 description: "Echo the text back".to_string(),
@@ -283,13 +376,16 @@ mod tests {
 
     #[async_trait]
     impl Tool for InterruptedTool {
-        fn name(&self) -> &str {"interrupted"}
+        fn name(&self) -> &str {
+            "interrupted"
+        }
         fn definition(&self) -> ToolDefinition {
-            ToolDefinition { 
+            ToolDefinition {
                 kind: "function".to_string(),
                 name: "interrupted".to_string(),
-                description: "function that is interrupted and doesn't return a function output".to_string(),
-                parameters: None
+                description: "function that is interrupted and doesn't return a function output"
+                    .to_string(),
+                parameters: None,
             }
         }
         async fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
@@ -302,10 +398,11 @@ mod tests {
         serde_json::from_value(json!({
             "id": "resp_1", "object": "response", "created_at": 0,
             "status": "completed", "model": "mock", "output": output
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
-    fn test_agent(responses: Vec<protocol::ModelResponse>) -> Agent {
+    async fn test_agent(responses: Vec<protocol::ModelResponse>) -> Result<Agent> {
         let config = config::Config {
             model_path: "mock".into(),
             endpoint_url: "http://localhost".parse().unwrap(),
@@ -313,11 +410,21 @@ mod tests {
             max_output_tokens: 100,
             system_prompt_path: None,
         };
-        let client = MockClient {responses: Mutex::new(responses.into()) };
-        Agent::new(config, Box::new(client), vec![Box::new(EchoTool), Box::new(InterruptedTool)], SystemPrompt::from_text("Hello"))
+        let agent_context = AgentContext::new(None);
+        let client = MockClient {
+            responses: Mutex::new(responses.into()),
+        };
+        Agent::new(
+            config,
+            Box::new(client),
+            vec![Box::new(EchoTool), Box::new(InterruptedTool)],
+            SystemPrompt::from_text("Hello"),
+            agent_context,
+        )
+        .await
     }
 
-    fn agent_with_client(client: Box<dyn ModelClient>) -> Agent {
+    async fn agent_with_client(client: Box<dyn ModelClient>) -> Result<Agent> {
         let config = config::Config {
             model_path: "mock".into(),
             endpoint_url: "http://localhost".parse().unwrap(),
@@ -325,14 +432,29 @@ mod tests {
             max_output_tokens: 100,
             system_prompt_path: None,
         };
-        Agent::new(config, client, vec![], SystemPrompt::from_text("Hello"))
+        let agent_context = AgentContext::new(None);
+        Agent::new(
+            config,
+            client,
+            vec![],
+            SystemPrompt::from_text("Hello"),
+            agent_context,
+        )
+        .await
     }
 
-    async fn run(agent: &mut Agent, prompt: &str, cancel: Option<CancellationToken>) -> Vec<AgentEvent> {
+    async fn run(
+        agent: &mut Agent,
+        prompt: &str,
+        cancel: Option<CancellationToken>,
+    ) -> Vec<AgentEvent> {
         let cancel = cancel.unwrap_or_default();
         let mut events = Vec::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        agent.run_loop(prompt.to_string(), tx, cancel).await.unwrap();
+        agent
+            .run_loop(prompt.to_string(), tx, cancel)
+            .await
+            .unwrap();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
@@ -340,172 +462,241 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_a_tool_call_then_finishes_on_message() {
+    async fn runs_a_tool_call_then_finishes_on_message() -> Result<()> {
         let mut agent = test_agent(vec![
             response(json!([
-                {
-                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
-                    "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-                }])),
+            {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+            }])),
             response(json!([{
                 "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "done", "annotations": []}],
-            }]))
-        ]);
+            }])),
+        ])
+        .await?;
         let events = run(&mut agent, "hi", None).await;
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::ToolCallStart {name: "echo".into(), args: r#"{"text": "hello"}"#.into()},
-            AgentEvent::ToolCallEnd { name: "echo".into(), output: "hello".into(), is_error: false },
-            AgentEvent::TurnEnd,
-            AgentEvent::TurnStart,
-            AgentEvent::AssistantMessageStart,
-            AgentEvent::AssistantMessageEnd { text: "done".into() },
-            AgentEvent::TurnEnd,
-            AgentEvent::AgentEnd,
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::ToolCallStart {
+                    name: "echo".into(),
+                    args: r#"{"text": "hello"}"#.into()
+                },
+                AgentEvent::ToolCallEnd {
+                    name: "echo".into(),
+                    output: "hello".into(),
+                    is_error: false
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::TurnStart,
+                AgentEvent::AssistantMessageStart,
+                AgentEvent::AssistantMessageEnd {
+                    text: "done".into()
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::AgentEnd,
+            ]
+        );
         assert_eq!(agent.context.history().len(), 4);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_failed_request() {
-        let mut agent = test_agent(vec![]);
+    async fn run_failed_request() -> Result<()> {
+        let mut agent = test_agent(vec![]).await?;
         let events = run(&mut agent, "hi", None).await;
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::Error {message: "mock ran out of responses".into()},
-            AgentEvent::TurnEnd,
-            AgentEvent::AgentEnd,
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::Error {
+                    message: "mock ran out of responses".into()
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::AgentEnd,
+            ]
+        );
         assert_eq!(agent.context.history().len(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_failed_request_after_tool() {
-        let mut agent = test_agent(vec![
-            response(json!([
-                {
-                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
-                    "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-                }])),
-        ]);
+    async fn run_failed_request_after_tool() -> Result<()> {
+        let mut agent = test_agent(vec![response(json!([
+        {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+        }]))])
+        .await?;
         let events = run(&mut agent, "hi", None).await;
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::ToolCallStart {name: "echo".into(), args: r#"{"text": "hello"}"#.into()},
-            AgentEvent::ToolCallEnd { name: "echo".into(), output: "hello".into(), is_error: false },
-            AgentEvent::TurnEnd,
-            AgentEvent::TurnStart,
-            AgentEvent::Error {message: "mock ran out of responses".into()},
-            AgentEvent::TurnEnd,
-            AgentEvent::AgentEnd,
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::ToolCallStart {
+                    name: "echo".into(),
+                    args: r#"{"text": "hello"}"#.into()
+                },
+                AgentEvent::ToolCallEnd {
+                    name: "echo".into(),
+                    output: "hello".into(),
+                    is_error: false
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::TurnStart,
+                AgentEvent::Error {
+                    message: "mock ran out of responses".into()
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::AgentEnd,
+            ]
+        );
         assert_eq!(agent.context.history().len(), 3);
         assert!(matches!(
             agent.context.history().last(),
             Some(protocol::TurnItem::FunctionOutput(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_unknown_tool() {
+    async fn run_unknown_tool() -> Result<()> {
         let mut agent = test_agent(vec![
             response(json!([
-                {
-                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
-                    "name": "unknown_tool", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-                }])),
+            {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "unknown_tool", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+            }])),
             response(json!([{
                 "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "done", "annotations": []}],
-            }]))
-        ]);
+            }])),
+        ])
+        .await?;
         let events = run(&mut agent, "hi", None).await;
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::ToolCallStart {name: "unknown_tool".into(), args: r#"{"text": "hello"}"#.into()},
-            AgentEvent::ToolCallEnd { name: "unknown_tool".into(), output: "ERROR: unknown tool unknown_tool".into(), is_error: true },
-            AgentEvent::TurnEnd,
-            AgentEvent::TurnStart,
-            AgentEvent::AssistantMessageStart,
-            AgentEvent::AssistantMessageEnd { text: "done".into() },
-            AgentEvent::TurnEnd,
-            AgentEvent::AgentEnd,
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::ToolCallStart {
+                    name: "unknown_tool".into(),
+                    args: r#"{"text": "hello"}"#.into()
+                },
+                AgentEvent::ToolCallEnd {
+                    name: "unknown_tool".into(),
+                    output: "ERROR: unknown tool unknown_tool".into(),
+                    is_error: true
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::TurnStart,
+                AgentEvent::AssistantMessageStart,
+                AgentEvent::AssistantMessageEnd {
+                    text: "done".into()
+                },
+                AgentEvent::TurnEnd,
+                AgentEvent::AgentEnd,
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_failed_function_call_injects_aborted_response() {
-        let mut agent = test_agent(vec![
-            response(json!([
-                {
-                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
-                    "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-                }])),
-        ]);
+    async fn run_failed_function_call_injects_aborted_response() -> Result<()> {
+        let mut agent = test_agent(vec![response(json!([
+        {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+        }]))])
+        .await?;
         let duration = std::time::Duration::from_millis(50);
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut events = Vec::new();
-        
-        let dropped= tokio::time::timeout(duration, agent.run_loop("hi".to_string(), tx, cancel)).await;
+
+        let dropped =
+            tokio::time::timeout(duration, agent.run_loop("hi".to_string(), tx, cancel)).await;
         assert!(dropped.is_err());
 
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::ToolCallStart {name: "interrupted".into(), args: r#"{"text": "hello"}"#.into()},
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::ToolCallStart {
+                    name: "interrupted".into(),
+                    args: r#"{"text": "hello"}"#.into()
+                },
+            ]
+        );
         let _ = run(&mut agent, "hi", None).await;
-        assert!(matches!(agent.context.history().last(), Some(protocol::TurnItem::FunctionOutput(protocol::FunctionCallOutput { .. }))));
-        if let Some(protocol::TurnItem::FunctionOutput(protocol::FunctionCallOutput { call_id, .. })) = agent.context.history().last() {
+        assert!(matches!(
+            agent.context.history().last(),
+            Some(protocol::TurnItem::FunctionOutput(
+                protocol::FunctionCallOutput { .. }
+            ))
+        ));
+        if let Some(protocol::TurnItem::FunctionOutput(protocol::FunctionCallOutput {
+            call_id,
+            ..
+        })) = agent.context.history().last()
+        {
             assert_eq!(call_id.to_string(), "call_1".to_string());
         }
-
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_cancelled_tool_call() {
-        let mut agent = test_agent(vec![
-            response(json!([
-                {
-                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
-                    "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-                }])),
-        ]);
+    async fn run_cancelled_tool_call() -> Result<()> {
+        let mut agent = test_agent(vec![response(json!([
+        {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+        }]))])
+        .await?;
         let cancel = CancellationToken::new();
-        let task = tokio::spawn( {
+        let task = tokio::spawn({
             let cancel = cancel.clone();
-            async move {
-                run(&mut agent, "hi", Some(cancel)).await
-        }});
+            async move { run(&mut agent, "hi", Some(cancel)).await }
+        });
 
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         cancel.cancel();
 
         let events = task.await.unwrap();
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::ToolCallStart {name: "interrupted".into(), args: r#"{"text": "hello"}"#.into()},
-            AgentEvent::ToolCallEnd {name: "interrupted".into(), output: "aborted".into(), is_error: true},
-            AgentEvent::Interrupted,
-            AgentEvent::TurnEnd,
-            AgentEvent::AgentEnd,
-        ]);
-
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::ToolCallStart {
+                    name: "interrupted".into(),
+                    args: r#"{"text": "hello"}"#.into()
+                },
+                AgentEvent::ToolCallEnd {
+                    name: "interrupted".into(),
+                    output: "aborted".into(),
+                    is_error: true
+                },
+                AgentEvent::Interrupted,
+                AgentEvent::TurnEnd,
+                AgentEvent::AgentEnd,
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cancel_during_a_request_rolls_back_the_prompt() {
-        let mut agent = agent_with_client(Box::new(HangingClient));
+    async fn cancel_during_a_request_rolls_back_the_prompt() -> Result<()> {
+        let mut agent = agent_with_client(Box::new(HangingClient)).await?;
         let cancel = CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
@@ -517,17 +708,19 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         cancel.cancel();
         let (agent, events) = task.await.unwrap();
-        assert_eq!(events, vec![
-            AgentEvent::AgentStart,
-            AgentEvent::TurnStart,
-            AgentEvent::AssistantMessageStart,
-            AgentEvent::AssistantMessageDelta { text: "par".into() },
-            AgentEvent::Interrupted,
-            AgentEvent::TurnEnd,
-            AgentEvent::AgentEnd,
-        ]);
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::TurnStart,
+                AgentEvent::AssistantMessageStart,
+                AgentEvent::AssistantMessageDelta { text: "par".into() },
+                AgentEvent::Interrupted,
+                AgentEvent::TurnEnd,
+                AgentEvent::AgentEnd,
+            ]
+        );
         assert_eq!(agent.context.history().len(), 0);
+        Ok(())
     }
-
-
 }

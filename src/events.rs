@@ -3,7 +3,9 @@ pub enum AgentEvent {
     AgentStart,
     TurnStart,
     AssistantMessageStart,
-    AssistantMessageDelta {text: String},
+    AssistantMessageDelta {
+        text: String,
+    },
     AssistantMessageEnd {
         text: String,
     },
@@ -12,18 +14,22 @@ pub enum AgentEvent {
         text: String,
     },
     ReasoningEnd {
-        text: String
+        text: String,
     },
     ToolCallStart {
-        name: String, args: String,
+        name: String,
+        args: String,
     },
     ToolCallUpdate,
     ToolCallEnd {
-        name: String, output: String,
+        name: String,
+        output: String,
         is_error: bool,
     },
     TurnEnd,
     AgentEnd,
     Interrupted,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }

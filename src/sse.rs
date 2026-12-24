@@ -1,6 +1,6 @@
 #[derive(Default)]
 pub struct SseParser {
-    buffer: Vec<u8>
+    buffer: Vec<u8>,
 }
 
 impl SseParser {
@@ -22,7 +22,6 @@ impl SseParser {
         payloads
     }
 }
-
 
 #[cfg(test)]
 mod tests {
