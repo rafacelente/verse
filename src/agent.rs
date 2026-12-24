@@ -118,7 +118,7 @@ pub struct Agent {
     client: Box<dyn ModelClient>,
     tools: Vec<Box<dyn Tool>>,
     tool_definitions: Vec<ToolDefinition>,
-    pub context: AgentContext,
+    context: AgentContext,
     system_prompt: SystemPrompt,
 }
 
