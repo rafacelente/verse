@@ -123,22 +123,22 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub async fn new(
+    pub fn new(
         config: config::Config,
         client: Box<dyn ModelClient>,
         tools: Vec<Box<dyn Tool>>,
         system_prompt: SystemPrompt,
         agent_context: AgentContext,
-    ) -> Result<Self> {
+    ) -> Self {
         let tool_definitions = tools.iter().map(|t| t.definition()).collect();
-        Ok(Self {
+        Self {
             config,
             client,
             tools,
             tool_definitions,
             context: agent_context,
             system_prompt,
-        })
+        }
     }
 
     async fn sample(
@@ -402,7 +402,14 @@ mod tests {
         .unwrap()
     }
 
-    async fn test_agent(responses: Vec<protocol::ModelResponse>) -> Result<Agent> {
+    fn test_agent(responses: Vec<protocol::ModelResponse>) -> Agent {
+        test_agent_with_context(responses, AgentContext::new(None))
+    }
+
+    fn test_agent_with_context(
+        responses: Vec<protocol::ModelResponse>,
+        agent_context: AgentContext,
+    ) -> Agent {
         let config = config::Config {
             model_path: "mock".into(),
             endpoint_url: "http://localhost".parse().unwrap(),
@@ -410,7 +417,6 @@ mod tests {
             max_output_tokens: 100,
             system_prompt_path: None,
         };
-        let agent_context = AgentContext::new(None);
         let client = MockClient {
             responses: Mutex::new(responses.into()),
         };
@@ -421,10 +427,9 @@ mod tests {
             SystemPrompt::from_text("Hello"),
             agent_context,
         )
-        .await
     }
 
-    async fn agent_with_client(client: Box<dyn ModelClient>) -> Result<Agent> {
+    fn agent_with_client(client: Box<dyn ModelClient>) -> Agent {
         let config = config::Config {
             model_path: "mock".into(),
             endpoint_url: "http://localhost".parse().unwrap(),
@@ -440,7 +445,6 @@ mod tests {
             SystemPrompt::from_text("Hello"),
             agent_context,
         )
-        .await
     }
 
     async fn run(
@@ -473,8 +477,7 @@ mod tests {
                 "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "done", "annotations": []}],
             }])),
-        ])
-        .await?;
+        ]);
         let events = run(&mut agent, "hi", None).await;
         assert_eq!(
             events,
@@ -506,7 +509,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_failed_request() -> Result<()> {
-        let mut agent = test_agent(vec![]).await?;
+        let mut agent = test_agent(vec![]);
         let events = run(&mut agent, "hi", None).await;
         assert_eq!(
             events,
@@ -530,8 +533,7 @@ mod tests {
         {
             "type": "function_call", "id": "fc_1", "call_id": "call_1",
             "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-        }]))])
-        .await?;
+        }]))]);
         let events = run(&mut agent, "hi", None).await;
         assert_eq!(
             events,
@@ -576,8 +578,7 @@ mod tests {
                 "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "done", "annotations": []}],
             }])),
-        ])
-        .await?;
+        ]);
         let events = run(&mut agent, "hi", None).await;
         assert_eq!(
             events,
@@ -612,8 +613,7 @@ mod tests {
         {
             "type": "function_call", "id": "fc_1", "call_id": "call_1",
             "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-        }]))])
-        .await?;
+        }]))]);
         let duration = std::time::Duration::from_millis(50);
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -660,8 +660,7 @@ mod tests {
         {
             "type": "function_call", "id": "fc_1", "call_id": "call_1",
             "name": "interrupted", "arguments": r#"{"text": "hello"}"#, "status": "completed"
-        }]))])
-        .await?;
+        }]))]);
         let cancel = CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
@@ -696,7 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_during_a_request_rolls_back_the_prompt() -> Result<()> {
-        let mut agent = agent_with_client(Box::new(HangingClient)).await?;
+        let mut agent = agent_with_client(Box::new(HangingClient));
         let cancel = CancellationToken::new();
         let task = tokio::spawn({
             let cancel = cancel.clone();
@@ -721,6 +720,175 @@ mod tests {
             ]
         );
         assert_eq!(agent.context.history().len(), 0);
+        Ok(())
+    }
+
+    fn message(text: &str) -> protocol::ModelResponse {
+        response(json!([{
+            "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }]))
+    }
+
+    async fn file_links(dir: &Path, id: uuid::Uuid) -> Result<Vec<(u64, Option<u64>)>> {
+        let lines = crate::session::read_session(&dir.join(format!("{id}.jsonl"))).await?;
+        Ok(lines
+            .into_iter()
+            .filter_map(|line| match line {
+                SessionLine::Entry { id, parent, .. } => Some((id, parent)),
+                SessionLine::Session { .. } => None,
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn resume_restores_the_conversation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, id) = SessionWriter::create(dir.path(), Path::new("/")).await?;
+        let mut agent = test_agent_with_context(
+            vec![
+                response(json!([{
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "echo", "arguments": r#"{"text": "hello"}"#, "status": "completed"
+                }])),
+                message("done"),
+            ],
+            AgentContext::new(Some(writer)),
+        );
+        run(&mut agent, "hi", None).await;
+        drop(agent);
+
+        let (writer, restored) = SessionWriter::resume(dir.path(), id).await?;
+        assert_eq!(restored.ids, vec![1, 2, 3, 4]);
+        assert_eq!(restored.next_id, 5);
+
+        let mut agent = test_agent_with_context(
+            vec![message("again")],
+            AgentContext::from_history(restored, Some(writer)),
+        );
+        run(&mut agent, "more", None).await;
+        assert_eq!(agent.context.history().len(), 6);
+        assert_eq!(
+            file_links(dir.path(), id).await?,
+            vec![
+                (1, None),
+                (2, Some(1)),
+                (3, Some(2)),
+                (4, Some(3)),
+                (5, Some(4)),
+                (6, Some(5)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_after_a_rolled_back_prompt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, id) = SessionWriter::create(dir.path(), Path::new("/")).await?;
+        // No responses: the first request fails and the prompt is rolled back in memory,
+        // but its line stays in the file.
+        let mut agent = test_agent_with_context(vec![], AgentContext::new(Some(writer)));
+        run(&mut agent, "lost", None).await;
+        assert_eq!(agent.context.history().len(), 0);
+        drop(agent);
+
+        let (writer, restored) = SessionWriter::resume(dir.path(), id).await?;
+        assert_eq!(restored.ids, vec![1]);
+
+        let mut agent = test_agent_with_context(
+            vec![message("ok")],
+            AgentContext::from_history(restored, Some(writer)),
+        );
+        run(&mut agent, "again", None).await;
+        assert_eq!(agent.context.history().len(), 2);
+        assert_eq!(
+            file_links(dir.path(), id).await?,
+            vec![(1, None), (2, None), (3, Some(2))]
+        );
+        drop(agent);
+
+        let (_, restored) = SessionWriter::resume(dir.path(), id).await?;
+        assert_eq!(restored.ids, vec![2, 3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_after_dying_mid_tool() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, id) = SessionWriter::create(dir.path(), Path::new("/")).await?;
+        let mut agent = test_agent_with_context(
+            vec![response(json!([{
+                "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                "name": "interrupted", "arguments": "{}", "status": "completed"
+            }]))],
+            AgentContext::new(Some(writer)),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            agent.run_loop("hi".to_string(), tx, CancellationToken::new()),
+        )
+        .await;
+        assert!(dropped.is_err());
+        drop(agent);
+
+        let (writer, restored) = SessionWriter::resume(dir.path(), id).await?;
+        assert_eq!(restored.ids, vec![1, 2]);
+
+        let mut agent = test_agent_with_context(
+            vec![message("ok")],
+            AgentContext::from_history(restored, Some(writer)),
+        );
+        run(&mut agent, "again", None).await;
+        assert_eq!(agent.context.history().len(), 5);
+        assert!(matches!(
+            &agent.context.history()[2],
+            TurnItem::FunctionOutput(output) if output.call_id == "call_1"
+        ));
+        assert_eq!(
+            file_links(dir.path(), id).await?,
+            vec![
+                (1, None),
+                (2, Some(1)),
+                (3, Some(2)),
+                (4, Some(3)),
+                (5, Some(4)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_fails_on_a_cut_off_last_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (writer, id) = SessionWriter::create(dir.path(), Path::new("/")).await?;
+        let mut agent =
+            test_agent_with_context(vec![message("done")], AgentContext::new(Some(writer)));
+        run(&mut agent, "hi", None).await;
+        drop(agent);
+
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let mut text = std::fs::read_to_string(&path)?;
+        text.push_str(r#"{"type":"entry","id":3,"par"#);
+        std::fs::write(&path, text)?;
+
+        let err = SessionWriter::resume(dir.path(), id)
+            .await
+            .err()
+            .expect("a cut-off line should fail");
+        assert!(format!("{err:#}").starts_with("invalid session line 4"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_fails_on_an_unknown_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let err = SessionWriter::resume(dir.path(), uuid::Uuid::now_v7())
+            .await
+            .err()
+            .expect("an unknown id should fail");
+        assert!(format!("{err:#}").starts_with("failed to open session file"));
         Ok(())
     }
 }

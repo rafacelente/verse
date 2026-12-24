@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let mut agent = Agent::new(config, client, tools, system_prompt, context).await?;
+    let mut agent = Agent::new(config, client, tools, system_prompt, context);
 
     let mut rl = DefaultEditor::new()?;
 

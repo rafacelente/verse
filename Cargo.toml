@@ -15,6 +15,8 @@ async-trait = "0.1"
 tokio = {version = "1", features = ["full"]}
 tokio-util = "0.7"
 futures-util = "0.3"
-uuid = { version = "1.29.3", features = ["v4", "v7"] }
-tempfile = "3.27.0"
+uuid = { version = "1.29.3", features = ["v7"] }
 clap = { version = "4.6.10", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

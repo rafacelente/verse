@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,6 @@ pub struct RestoredPath {
 
 pub struct SessionWriter {
     file: File,
-    path: PathBuf,
 }
 
 impl SessionWriter {
@@ -57,17 +56,17 @@ impl SessionWriter {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!("failed to create session directory {}", parent.display())
+            })?;
         }
         let file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .await?;
-        Ok(Self {
-            file,
-            path: path.to_path_buf(),
-        })
+            .await
+            .with_context(|| format!("failed to open session file {}", path.display()))?;
+        Ok(Self { file })
     }
 
     pub async fn resume(dir: &Path, id: Uuid) -> Result<(Self, RestoredPath)> {
@@ -75,18 +74,12 @@ impl SessionWriter {
         let lines = read_session(&path).await?;
         let restored = active_path(lines)?;
         let file = tokio::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .await?;
+            .append(true)
+            .open(&path)
+            .await
+            .with_context(|| format!("failed to open session file {}", path.display()))?;
 
-        Ok((Self { file, path }, restored))
-    }
-
-    pub fn get_path(&self) -> &str {
-        match self.path.to_str() {
-            Some(s) => s,
-            None => panic!("Couldn't get path to session"),
-        }
+        Ok((Self { file }, restored))
     }
 
     pub async fn append(&mut self, line: &SessionLine<&TurnItem>) -> Result<()> {
@@ -144,7 +137,7 @@ pub fn active_path(lines: Vec<SessionLine>) -> Result<RestoredPath> {
     let mut ids: Vec<u64> = Vec::new();
     while let Some(id) = current {
         let (parent, item) = entries.remove(&id).with_context(|| {
-            format!("Cannot restore session. Entry {id} references missing parent.")
+            format!("Cannot restore session. Entry {id} is missing or referenced twice.")
         })?;
         history.push(item);
         ids.push(id);
@@ -226,5 +219,84 @@ mod tests {
 
         assert_eq!(read_lines(&path).await?.len(), 2);
         Ok(())
+    }
+
+    fn header() -> SessionLine {
+        SessionLine::Session {
+            version: SESSION_VERSION,
+            session: "x".into(),
+            cwd: "/".into(),
+        }
+    }
+
+    fn entry(id: u64, parent: Option<u64>, text: &str) -> SessionLine {
+        SessionLine::Entry {
+            id,
+            parent,
+            item: TurnItem::User(crate::protocol::UserMessage {
+                role: "user".into(),
+                content: text.into(),
+            }),
+        }
+    }
+
+    fn texts(history: &[TurnItem]) -> Vec<&str> {
+        history
+            .iter()
+            .map(|item| match item {
+                TurnItem::User(message) => message.content.as_str(),
+                other => panic!("expected a user message, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn active_path_skips_an_abandoned_branch() -> Result<()> {
+        let restored = active_path(vec![
+            header(),
+            entry(1, None, "a"),
+            entry(2, Some(1), "b"),
+            entry(3, Some(2), "abandoned"),
+            entry(4, Some(2), "c"),
+        ])?;
+        assert_eq!(texts(&restored.history), vec!["a", "b", "c"]);
+        assert_eq!(restored.ids, vec![1, 2, 4]);
+        assert_eq!(restored.next_id, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn next_id_counts_abandoned_entries() -> Result<()> {
+        // The leaf is entry 2, but id 3 was already used by an abandoned branch.
+        let restored = active_path(vec![
+            header(),
+            entry(1, None, "a"),
+            entry(3, Some(1), "abandoned"),
+            entry(2, Some(1), "b"),
+        ])?;
+        assert_eq!(restored.ids, vec![1, 2]);
+        assert_eq!(restored.next_id, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn active_path_fails_on_a_missing_parent() {
+        let err = active_path(vec![header(), entry(2, Some(1), "b")])
+            .err()
+            .expect("a missing parent should fail");
+        assert_eq!(
+            format!("{err:#}"),
+            "Cannot restore session. Entry 1 is missing or referenced twice."
+        );
+    }
+
+    #[test]
+    fn active_path_fails_on_a_cycle() {
+        let result = active_path(vec![
+            header(),
+            entry(1, Some(2), "a"),
+            entry(2, Some(1), "b"),
+        ]);
+        assert!(result.is_err());
     }
 }
