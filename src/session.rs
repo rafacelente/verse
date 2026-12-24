@@ -48,7 +48,7 @@ impl SessionWriter {
     }
     async fn write_header(&mut self, id: Uuid, cwd: &Path) -> Result<()> {
         let header = SessionLine::Session {
-            version: 1,
+            version: SESSION_VERSION,
             session: id.to_string(),
             cwd: cwd.to_string_lossy().into_owned(),
         };
